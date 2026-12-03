@@ -8236,16 +8236,6 @@ static inline void get_device_info_fstatfs( FILE_FS_DEVICE_INFORMATION *info, co
 }
 #endif
 
-static inline BOOL is_device_placeholder( int fd )
-{
-    static const char wine_placeholder[] = "Wine device placeholder";
-    char buffer[sizeof(wine_placeholder)-1];
-
-    if (pread( fd, buffer, sizeof(wine_placeholder) - 1, 0 ) != sizeof(wine_placeholder) - 1)
-        return FALSE;
-    return !memcmp( buffer, wine_placeholder, sizeof(wine_placeholder) - 1 );
-}
-
 NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
 {
     struct stat st;
@@ -8308,10 +8298,6 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
     else if (S_ISFIFO( st.st_mode ) || S_ISSOCK( st.st_mode ))
     {
         info->DeviceType = FILE_DEVICE_NAMED_PIPE;
-    }
-    else if (is_device_placeholder( fd ))
-    {
-        info->DeviceType = FILE_DEVICE_DISK;
     }
     else  /* regular file or directory */
     {

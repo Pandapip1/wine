@@ -5788,6 +5788,49 @@ static void test_file_mode(void)
     pRtlFreeUnicodeString(&file_name);
 }
 
+static void test_volume_device_information_atime(void)
+{
+    static const char contents[1024] = { 'a' };
+    FILE_BASIC_INFORMATION before, after;
+    FILE_FS_DEVICE_INFORMATION device;
+    IO_STATUS_BLOCK io;
+    HANDLE file;
+    DWORD written;
+    NTSTATUS status;
+    unsigned int i;
+
+    for (i = 0; i < 2; ++i)
+    {
+        if (!(file = create_temp_file( 0 ))) return;
+        if (i)
+            ok( WriteFile( file, contents, sizeof(contents), &written, NULL ) &&
+                written == sizeof(contents), "Failed to write file contents.\n" );
+
+        memset( &before, 0, sizeof(before) );
+        before.LastAccessTime.QuadPart = 126227808000000000ull;
+        status = pNtSetInformationFile( file, &io, &before, sizeof(before), FileBasicInformation );
+        ok( !status, "Setting old access time returned %#lx.\n", status );
+        status = pNtQueryInformationFile( file, &io, &before, sizeof(before), FileBasicInformation );
+        ok( !status, "Querying old access time returned %#lx.\n", status );
+        if (status)
+        {
+            CloseHandle( file );
+            continue;
+        }
+
+        status = pNtQueryVolumeInformationFile( file, &io, &device, sizeof(device), FileFsDeviceInformation );
+        ok( !status, "Querying volume device information returned %#lx.\n", status );
+        status = pNtQueryInformationFile( file, &io, &after, sizeof(after), FileBasicInformation );
+        ok( !status, "Querying access time afterward returned %#lx.\n", status );
+        if (!status)
+            ok( after.LastAccessTime.QuadPart == before.LastAccessTime.QuadPart,
+                "Volume query changed access time from %s to %s.\n",
+                wine_dbgstr_longlong(before.LastAccessTime.QuadPart),
+                wine_dbgstr_longlong(after.LastAccessTime.QuadPart) );
+        CloseHandle( file );
+    }
+}
+
 static void test_query_volume_information_file(void)
 {
     NTSTATUS status;
@@ -8555,6 +8598,7 @@ START_TEST(file)
     test_file_mode();
     test_file_readonly_access();
     test_query_volume_information_file();
+    test_volume_device_information_atime();
     test_query_attribute_information_file();
     test_ioctl();
     test_query_ea();
