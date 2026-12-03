@@ -80,6 +80,91 @@ static void CALLBACK test_NtCreateThreadEx_proc(void *param)
 {
 }
 
+struct thread_stack_args
+{
+    SIZE_T commit, reserve, actual_reserve;
+};
+
+static volatile unsigned int stack_offset;
+
+static DECLSPEC_NOINLINE void grow_stack( unsigned int depth )
+{
+    volatile char page[2048];
+
+    page[0] = 0;
+    if (depth) grow_stack( depth - 1 );
+    page[stack_offset & (sizeof(page) - 1)] = page[0];
+}
+
+static void CALLBACK test_thread_stack_proc( void *arg )
+{
+    const struct thread_stack_args *args = arg;
+    SIZE_T commit = args->commit, reserve = args->actual_reserve;
+    volatile NT_TIB *tib = &NtCurrentTeb()->Tib;
+    char *base = tib->StackBase, *limit = tib->StackLimit;
+    MEMORY_BASIC_INFORMATION info;
+    SIZE_T ret;
+
+    ok( base - limit == commit, "Expected %#x committed bytes, got %#x.\n",
+        (unsigned int)commit, (unsigned int)(base - limit) );
+    if (commit == reserve) return;
+
+    ret = VirtualQuery( limit - 1, &info, sizeof(info) );
+    ok( ret == sizeof(info), "VirtualQuery returned %u.\n", (unsigned int)ret );
+    if (ret)
+    {
+        ok( info.State == MEM_COMMIT, "Expected a committed guard, got state %#lx.\n", info.State );
+        ok( info.Protect == (PAGE_READWRITE | PAGE_GUARD), "Unexpected guard protection %#lx.\n", info.Protect );
+        ok( (char *)info.AllocationBase == base - reserve, "Unexpected stack allocation base %p.\n",
+            info.AllocationBase );
+    }
+    ret = VirtualQuery( base - reserve, &info, sizeof(info) );
+    ok( ret == sizeof(info), "VirtualQuery returned %u.\n", (unsigned int)ret );
+    if (ret) ok( info.State == MEM_RESERVE, "Expected reserved stack space, got state %#lx.\n", info.State );
+
+    if (commit == 0x10000)
+    {
+        grow_stack( 64 );
+        ok( (char *)tib->StackLimit < limit, "The committed stack did not grow.\n" );
+    }
+}
+
+static void test_thread_stack(void)
+{
+    static struct thread_stack_args cases[] =
+    {
+        {0x10000, 0x100000, 0x100000},
+        {0x10000, 0x101000, 0x110000},
+        {0x110000, 0x110000, 0x200000},
+        {0x200000, 0x200000, 0x200000},
+    };
+    unsigned int i;
+    HANDLE thread;
+    NTSTATUS status;
+    DWORD ret;
+
+    if (!pNtCreateThreadEx)
+    {
+        win_skip( "NtCreateThreadEx is not available.\n" );
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        winetest_push_context( "case %u", i );
+        status = pNtCreateThreadEx( &thread, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(), test_thread_stack_proc,
+                                    &cases[i], 0, 0, cases[i].commit, cases[i].reserve, NULL );
+        ok( !status, "NtCreateThreadEx returned %#lx.\n", status );
+        if (!status)
+        {
+            ret = WaitForSingleObject( thread, 10000 );
+            ok( ret == WAIT_OBJECT_0, "WaitForSingleObject returned %#lx.\n", ret );
+            CloseHandle( thread );
+        }
+        winetest_pop_context();
+    }
+}
+
 static void test_dbg_hidden_thread_creation(void)
 {
     RTL_USER_PROCESS_PARAMETERS *params;
@@ -541,6 +626,7 @@ START_TEST(thread)
         if (is_arm64_native_machine) test_arm64_skip_loader_init();
     }
 
+    test_thread_stack();
     test_dbg_hidden_thread_creation();
     test_unique_teb();
     test_errno();
