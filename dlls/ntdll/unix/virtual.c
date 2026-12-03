@@ -4406,38 +4406,57 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
  *           virtual_alloc_thread_stack
  */
 NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
-                                     SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page )
+                                     SIZE_T reserve_size, SIZE_T commit_size, unsigned int guard_pages )
 {
     struct file_view *view;
     NTSTATUS status;
     sigset_t sigset;
+    const SIZE_T stack_reserve_granularity = 1024 * 1024;
     SIZE_T size;
+    char *limit;
 
     if (!reserve_size) reserve_size = main_image_info.MaximumStackSize;
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
 
+    /* Grow the reservation in MiB units if the requested commitment reaches it. */
+    if (guard_pages && commit_size >= reserve_size)
+    {
+        reserve_size = ROUND_SIZE( 0, commit_size, stack_reserve_granularity - 1 );
+        if (!reserve_size) return STATUS_INVALID_PARAMETER;
+    }
     size = max( reserve_size, commit_size );
-    if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+    if (!guard_pages) size = max( size, stack_reserve_granularity );
     size = ROUND_SIZE( 0, size, granularity_mask );
+    if (guard_pages)
+    {
+        commit_size = max( commit_size, page_size );
+        commit_size = ROUND_SIZE( 0, commit_size, host_page_mask );
+    }
+    else commit_size = size;
+    if (!size || !commit_size || commit_size > size) return STATUS_INVALID_PARAMETER;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE,
                        limit_low, limit_high, 0 );
     if (status != STATUS_SUCCESS) goto done;
+
+    limit = (char *)view->base + view->size - commit_size;
+    if (mprotect_range( limit, commit_size, VPROT_COMMITTED, 0 ))
+    {
+        delete_view( view );
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    set_page_vprot_bits( limit, commit_size, VPROT_COMMITTED, 0 );
+    /* Leave room below the guard for stack overflow handling. */
+    if (guard_pages && view->size - commit_size >= guard_pages * host_page_size)
+        set_page_vprot_bits( limit - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
 
 #ifdef VALGRIND_STACK_REGISTER
     VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );
 #endif
 
-    /* setup no access guard page */
-    if (guard_page)
-    {
-        set_page_vprot( view->base, host_page_size, 0 );
-        set_page_vprot( (char *)view->base + host_page_size, host_page_size,
-                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
-        mprotect_range( view->base, 2 * host_page_size , 0, 0 );
-    }
     VIRTUAL_DEBUG_DUMP_VIEW( view );
 
     /* note: limit is lower than base since the stack grows down */
@@ -4445,7 +4464,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     stack->OldStackLimit = 0;
     stack->DeallocationStack = view->base;
     stack->StackBase = (char *)view->base + view->size;
-    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+    stack->StackLimit = limit;
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
